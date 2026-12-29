@@ -115,6 +115,14 @@ GitHub Actions tests the Rust implementation, builds `linux/amd64` and
 - `CAPROVER_APP`
 - `CAPROVER_APP_TOKEN`
 
+CI restores Cargo downloads and compiled test dependencies using `rust-cache`.
+Docker Buildx imports/exports a separate GitHub Actions cache (v2, `mode=max`)
+including intermediate dependency layers for both architectures. Application
+source changes reuse those layers; changes to Cargo manifests or the builder
+image rebuild them. The first successful run populates the caches; GitHub
+retention and eviction policies still apply. ARM64 compilation continues to use
+QEMU, so uncached dependency builds can still take several minutes.
+
 Pushes to `main` and manual workflow dispatch deploy automatically. The GHCR
 package must be public or CapRover must have registry read credentials.
 The existing `captain-definition`, port, mount and application environment

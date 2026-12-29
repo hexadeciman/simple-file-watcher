@@ -26,6 +26,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Check and test
         run: |
           cargo fmt --check
@@ -53,12 +56,14 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          cache-from: type=gha,scope=filestreamer-multiarch,version=2
+          cache-to: type=gha,scope=filestreamer-multiarch,version=2,mode=max
           tags: |
             ${{ env.IMAGE_URL }}
             ${{ env.IMAGE_LATEST }}
