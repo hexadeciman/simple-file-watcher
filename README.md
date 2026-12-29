@@ -108,8 +108,9 @@ listens on **8080**. Mount the JSON directory read-only and make files readable
 by that UID. TLS terminates at CapRover; outbound HTTPS uses rustls with bundled
 trust roots. Local configuration and `.env` files are excluded from the image.
 
-GitHub Actions tests the Rust implementation, builds `linux/amd64` and
-`linux/arm64` images, pushes to GHCR, and deploys through the existing secrets:
+GitHub Actions tests the Rust implementation on a native `ubuntu-24.04-arm`
+runner, builds only `linux/arm64` for the Hetzner server, pushes to GHCR,
+and deploys through the existing secrets:
 
 - `CAPROVER_SERVER`
 - `CAPROVER_APP`
@@ -117,11 +118,12 @@ GitHub Actions tests the Rust implementation, builds `linux/amd64` and
 
 CI restores Cargo downloads and compiled test dependencies using `rust-cache`.
 Docker Buildx imports/exports a separate GitHub Actions cache (v2, `mode=max`)
-including intermediate dependency layers for both architectures. Application
+including intermediate ARM64 dependency layers. Application
 source changes reuse those layers; changes to Cargo manifests or the builder
 image rebuild them. The first successful run populates the caches; GitHub
-retention and eviction policies still apply. ARM64 compilation continues to use
-QEMU, so uncached dependency builds can still take several minutes.
+retention and eviction policies still apply. Builds run natively without QEMU.
+The cache also imports the former multi-architecture cache as a migration
+fallback; new cache exports use the ARM64-specific scope.
 
 Pushes to `main` and manual workflow dispatch deploy automatically. The GHCR
 package must be public or CapRover must have registry read credentials.
