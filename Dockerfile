@@ -1,23 +1,15 @@
-﻿FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
-WORKDIR /app
-RUN mkdir -p /data && chown $APP_UID /data
-USER $APP_UID
-EXPOSE 8080
-
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
-ARG BUILD_CONFIGURATION=Release
+FROM rust:1.93-bookworm AS build
 WORKDIR /src
-COPY ["FileStreamer.csproj", "./"]
-RUN dotnet restore "FileStreamer.csproj"
-COPY . .
-WORKDIR "/src/"
-RUN dotnet build "./FileStreamer.csproj" -c $BUILD_CONFIGURATION -o /app/build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked
 
-FROM build AS publish
-ARG BUILD_CONFIGURATION=Release
-RUN dotnet publish "./FileStreamer.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseAppHost=false
-
-FROM base AS final
+FROM debian:bookworm-slim
+RUN groupadd --gid 1654 app && useradd --uid 1654 --gid app --no-create-home app \
+    && mkdir /data && chown app:app /data
 WORKDIR /app
-COPY --from=publish /app/publish .
-ENTRYPOINT ["dotnet", "FileStreamer.dll"]
+COPY --from=build /src/target/release/filestreamer /usr/local/bin/filestreamer
+COPY appsettings.json ./
+USER 1654:1654
+EXPOSE 8080
+ENTRYPOINT ["filestreamer"]

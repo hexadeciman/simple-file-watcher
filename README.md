@@ -1,234 +1,127 @@
 # FileStreamer
 
-FileStreamer exposes a JSON file through:
+A small Rust service that exposes a changing JSON file over authenticated HTTP
+and WebSockets. Built with Axum, Tokio, notify, rustls and jsonwebtoken.
 
-- `GET /data`
-- WebSocket `/ws?token=<supabase-jwt>`
+## API
 
-The app reads a JSON file from disk, validates that it is valid JSON, and returns it as `application/json`. WebSocket clients receive the current JSON immediately after connecting and receive a new message every time the configured file changes.
+- `GET /data`, with `Authorization: Bearer <supabase-jwt>`, returns the current
+  file verbatim as `application/json; charset=utf-8`.
+- `/ws?token=<supabase-jwt>` upgrades to a WebSocket. A bearer header is also
+  supported. The first message is the current JSON, then changes are pushed.
+- Missing/invalid tokens return **401**; a valid token for a different user
+  returns **403**. Authentication runs before reading the file or upgrading.
+- Unreadable, oversized or invalid JSON returns **500 application/problem+json**
+  on HTTP and `{"error":"..."}` on WebSockets. Subsequent valid writes recover.
+- An authenticated `/ws` request without a WebSocket upgrade returns **400**.
 
-## Prerequisites
+Supabase **RS256 and ES256** tokens are verified using OIDC discovery and JWKS.
+Issuer, audience, expiry, optional not-before, signature and allowed subject are
+checked. HS256 tokens are not supported. Clock skew allowance is five minutes,
+matching the previous ASP.NET service.
 
-- Docker
-- Docker Compose
-- A Supabase user access token for the allowed user
-- Supabase project configured with asymmetric JWT signing keys
-
-This app validates Supabase JWTs through the project's OpenID/JWKS metadata. Legacy HS256 Supabase JWT-secret tokens are not supported by this configuration.
+Signing keys are cached for one hour. A new key ID triggers a refresh, with a
+one-minute minimum between attempts (including failures). A rotation during that
+minute may temporarily return 401 until the next request after the cooldown.
+Unavailable authentication metadata fails closed when a refresh is required.
+Discovery and JWKS must share the configured HTTPS origin.
 
 ## Configuration
 
-Runtime configuration should be provided through `.env` and `compose.yaml`. The Dockerfile only builds the image.
+The existing CapRover/Compose environment names remain supported:
 
-The committed `.env` contains the current Compose configuration:
+| Variable | Default / requirement |
+|---|---|
+| `JsonFile__Path` | `/data/live.json` |
+| `Supabase__Url` | Required HTTPS Supabase project URL |
+| `Supabase__AllowedUserId` | Required allowed JWT `sub` |
+| `Supabase__Audience` | `authenticated` |
+| `LISTEN_ADDR` | `0.0.0.0:8080` |
+| `ASPNETCORE_URLS` | Legacy single HTTP listener, e.g. `http://+:8080`; used if `LISTEN_ADDR` is absent |
+| `MAX_JSON_BYTES` | `1048576` (1 MiB), configurable up to 64 MiB |
+| `RUST_LOG` | `filestreamer=info` |
 
-```bash
-IMAGE_NAME=filestreamer
-HOST_PORT=8080
+`appsettings.json` and optional `appsettings.Local.json` are read at startup;
+environment variables take precedence. Their existing `JsonFile` and `Supabase`
+sections are unchanged. The parent directory of the JSON file must exist.
+Configuration changes require a restart.
 
-HOST_JSON_DIR=/your/local/dir/path
-CONTAINER_JSON_DIR=/data
-JSON_FILE_PATH=/data/data.json
+The parent directory is watched rather than the file inode, so atomic renames
+from `vitals.sh` work. Events are coalesced over 150 ms. Each WebSocket keeps only
+the latest pending snapshot; a slow client may skip intermediate updates and
+is disconnected if a write takes more than ten seconds. File reads and incoming
+WebSocket messages have size bounds. These bounds replace the previous
+unbounded behavior.
 
-SUPABASE_URL=https://yourproject.supabase.co
-ALLOWED_USER_ID=YOUR-SUPABASE-USER_ID
-SUPABASE_AUDIENCE=authenticated
+## Local development
+
+Install Rust 1.93 (the tested CI/container toolchain), then:
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --check
+cargo run --release --locked
 ```
 
-`HOST_JSON_DIR` is the directory on the Docker host. `JSON_FILE_PATH` is the full file path inside the container.
-
-The app also has safe defaults in `appsettings.json`:
+Set the required environment variables or create `appsettings.Local.json`:
 
 ```json
 {
-  "JsonFile": {
-    "Path": "/data/live.json"
-  },
+  "JsonFile": {"Path": "/absolute/path/to/vitals.json"},
   "Supabase": {
-    "Url": "",
-    "AllowedUserId": "",
+    "Url": "https://your-project.supabase.co",
+    "AllowedUserId": "your-user-id",
     "Audience": "authenticated"
   }
 }
 ```
 
-Compose maps the `.env` values to ASP.NET Core configuration variables:
-
-```bash
-JsonFile__Path=${JSON_FILE_PATH}
-Supabase__Url=${SUPABASE_URL}
-Supabase__AllowedUserId=${ALLOWED_USER_ID}
-Supabase__Audience=${SUPABASE_AUDIENCE}
-```
-
-## Dockerfile Settings
-
-The Dockerfile should not contain deployment-specific runtime settings. It uses the ASP.NET runtime image, exposes port `8080`, and starts `FileStreamer.dll`.
-
-Do not put host file paths, Supabase URLs, or allowed user IDs in the Dockerfile. Set those in `.env` instead.
-
-## Docker Compose
-
-The included `compose.yaml` reads `.env`, maps the host JSON directory into the container, and passes the required app settings:
-
-```yaml
-services:
-  filestreamer:
-    image: ${IMAGE_NAME:-filestreamer}
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "${HOST_PORT:-8080}:8080"
-    environment:
-      ASPNETCORE_URLS: http://+:8080
-      JsonFile__Path: ${JSON_FILE_PATH:-/data/live.json}
-      Supabase__Url: ${SUPABASE_URL}
-      Supabase__AllowedUserId: ${ALLOWED_USER_ID}
-      Supabase__Audience: ${SUPABASE_AUDIENCE:-authenticated}
-    volumes:
-      - ${HOST_JSON_DIR:-./data}:${CONTAINER_JSON_DIR:-/data}:ro
-```
-
-Make sure the configured host file exists before starting. With the committed `.env`, the expected host file is:
-
-```bash
-/Users/your-user/Projects/vitals/data.json
-```
-
-Run:
-
-```bash
-docker compose up --build
-```
-
-If your host writes the JSON file somewhere else, update `.env`.
-
-Example:
-
-```bash
-HOST_JSON_DIR=/host/path/export
-CONTAINER_JSON_DIR=/json-source
-JSON_FILE_PATH=/json-source/current.json
-```
-
-## CapRover Deployment
-
-This repo includes a CapRover `captain-definition`:
-
-```json
-{
-  "schemaVersion": 2,
-  "dockerfilePath": "./Dockerfile"
-}
-```
-
-GitHub Actions builds the Docker image in GitHub, pushes it to GitHub Container Registry, then asks CapRover to deploy that image. This keeps image builds off your server.
-
-### CapRover App Setup
-
-Create a CapRover app named `simple-file-watcher`, or use your preferred app name and set the same value in the GitHub secret `CAPROVER_APP`.
-
-In the CapRover app settings, configure these environment variables:
-
-```bash
-ASPNETCORE_URLS=http://+:8080
-JsonFile__Path=/data/data.json
-Supabase__Url=https://yourproject.supabase.co
-Supabase__AllowedUserId=YOUR-SUPABASE-USER-ID
-Supabase__Audience=authenticated
-```
-
-Configure persistent storage or a host path mount so the JSON file exists inside the app container at the same path used by `JsonFile__Path`. For example, mount the host/export directory to `/data` and make sure `/data/data.json` exists.
-
-The container listens on port `8080`, so configure the CapRover app container HTTP port as `8080`.
-
-### GitHub Actions Setup
-
-The workflow is in `.github/workflows/deploy.yml` and runs on pushes to `main` or manual `workflow_dispatch`.
-
-Add these repository secrets in GitHub:
-
-```bash
-CAPROVER_SERVER=https://captain.apps.your-domain.com
-CAPROVER_APP=simple-file-watcher
-CAPROVER_APP_TOKEN=your-caprover-app-token
-```
-
-To get `CAPROVER_APP_TOKEN`, open the app in CapRover, go to the Deployment tab, enable the app token, and copy it.
-
-The workflow pushes images to GitHub Container Registry using `GITHUB_TOKEN`. In GitHub, make sure Actions has package write permission:
-
-- Repository Settings
-- Actions
-- General
-- Workflow permissions
-- Select `Read and write permissions`
-
-If the CapRover app cannot pull from GHCR, either make the package public or configure `ghcr.io` as a private registry in CapRover with credentials that can read the package.
-
-## REST Usage
-
-```bash
+```sh
 curl http://localhost:8080/data \
   -H "Authorization: Bearer <supabase-jwt>"
 ```
 
-Responses:
+Tests use locally generated signing keys and a loopback OIDC provider; no real
+Supabase credentials or external authentication service are needed.
 
-- `200 application/json` when the token is valid and the file contains valid JSON
-- `401` when the token is missing or invalid
-- `403` when the token is valid but the `sub` claim is not the configured allowed user id
-- `500 application/problem+json` when the JSON file cannot be read or contains invalid JSON
+## Docker / CapRover
 
-## WebSocket Usage
-
-Connect to:
-
-```text
-ws://localhost:8080/ws?token=<supabase-jwt>
+```sh
+docker compose up --build
 ```
 
-Behavior:
+Compose reads these values from `.env` (not committed):
 
-- The token is validated with the same Supabase JWT settings as the REST endpoint.
-- The first message is the current JSON file content.
-- Every valid file change sends the new JSON content.
-- If the file is unreadable or invalid JSON when read, the WebSocket receives an error object:
-
-```json
-{"error":"..."}
+```dotenv
+HOST_PORT=8080
+HOST_JSON_DIR=/var/lib/simple-file-watcher/vitals-output
+CONTAINER_JSON_DIR=/data
+JSON_FILE_PATH=/data/vitals.json
+SUPABASE_URL=https://your-project.supabase.co
+ALLOWED_USER_ID=your-user-id
+SUPABASE_AUDIENCE=authenticated
 ```
 
+The image contains a release Rust executable, runs as UID/GID **1654**, and
+listens on **8080**. Mount the JSON directory read-only and make files readable
+by that UID. TLS terminates at CapRover; outbound HTTPS uses rustls with bundled
+trust roots. Local configuration and `.env` files are excluded from the image.
 
-## Local Development
+GitHub Actions tests the Rust implementation, builds `linux/amd64` and
+`linux/arm64` images, pushes to GHCR, and deploys through the existing secrets:
 
-For local non-Docker runs, create `appsettings.Local.json`. The current local file mirrors `.env`, but is ignored by git:
+- `CAPROVER_SERVER`
+- `CAPROVER_APP`
+- `CAPROVER_APP_TOKEN`
 
-```json
-{
-  "JsonFile": {
-    "Path": "your-local-path"
-  },
-  "Supabase": {
-    "Url": "https://your-project.supabase.co",
-    "AllowedUserId": "your-allowed-user",
-    "Audience": "authenticated"
-  }
-}
-```
+Pushes to `main` and manual workflow dispatch deploy automatically. The GHCR
+package must be public or CapRover must have registry read credentials.
+The existing `captain-definition`, port, mount and application environment
+variables remain compatible. The former .NET implementation remains in Git
+history for comparison or rollback.
 
-Run without Docker:
-
-```bash
-dotnet run
-```
-
-Then call:
-
-```bash
-curl http://localhost:5000/data \
-  -H "Authorization: Bearer <supabase-jwt>"
-```
-
-The exact local port can vary depending on the ASP.NET Core launch settings and environment. Docker always exposes `8080` with the included configuration.
+Before replacing production, record its current image reference. Compare memory
+using the same measurement (e.g. `docker stats --no-stream`) with representative
+authenticated HTTP traffic and WebSocket clients after warm-up. Local macOS
+RSS and Linux container memory are not directly comparable.

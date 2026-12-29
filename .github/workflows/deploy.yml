@@ -11,7 +11,6 @@ permissions:
   packages: write
 
 env:
-  DOTNET_VERSION: 10.0.x
   IMAGE_TAG: ${{ github.sha }}
 
 jobs:
@@ -22,16 +21,16 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.93.0
         with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
+          components: rustfmt, clippy
 
-      - name: Restore
-        run: dotnet restore FileStreamer.sln
-
-      - name: Build
-        run: dotnet build FileStreamer.sln --configuration Release --no-restore
+      - name: Check and test
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
       - name: Set Docker image name
         run: |
